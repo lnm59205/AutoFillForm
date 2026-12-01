@@ -48,7 +48,12 @@ create table if not exists public.saved_forms (
   unique (owner_name, form_url)
 );
 
--- Enable RLS & allow service_role full access (Worker uses SUPABASE_SERVICE_ROLE_KEY)
-alter table public.campaigns enable row level security;
-alter table public.campaign_items enable row level security;
-alter table public.saved_forms enable row level security;
+-- Grant full permissions for Worker (compatible with both legacy service_role and new sb_secret/sb_publishable keys)
+alter table public.campaigns disable row level security;
+alter table public.campaign_items disable row level security;
+alter table public.saved_forms disable row level security;
+
+grant all on table public.campaigns to anon, authenticated, service_role;
+grant all on table public.campaign_items to anon, authenticated, service_role;
+grant all on table public.saved_forms to anon, authenticated, service_role;
+grant usage, select on all sequences in schema public to anon, authenticated, service_role;

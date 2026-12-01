@@ -30,6 +30,23 @@ interface MemCampaign {
 
 let memCampaign: MemCampaign | null = null;
 let lastCampaignId: string | null = null;
+let supabasePermissionDenied = false;
+
+function isPermissionOrMissingTableError(errMsg?: string): boolean {
+  const m = (errMsg || '').toLowerCase();
+  return (
+    m.includes('permission denied') ||
+    m.includes('row-level security') ||
+    m.includes('does not exist') ||
+    m.includes('42501') ||
+    m.includes('42p01')
+  );
+}
+
+function getEffectiveSupabase(env: Env): SupabaseClient | null {
+  if (supabasePermissionDenied) return null;
+  return getSupabase(env);
+}
 
 function nowLog(msg: string): string {
   const d = new Date();
@@ -54,13 +71,14 @@ export async function createCampaign(
     estimatedEnd: string;
   },
 ) {
-  const sb = getSupabase(env);
+  const sb = getEffectiveSupabase(env);
   const logs = [
     nowLog(`✅ Sẵn sàng gửi vào ${params.formData.platform === 'microsoft' ? 'Microsoft Forms' : 'Google Forms'}: "${params.formData.title}"`),
     nowLog(`🚀 Khởi chạy ${params.rows.length} lượt (${params.modeLabel}). Dự kiến xong: ${params.estimatedEnd || 'ngay'}`),
   ];
 
-  if (!sb) {
+  const startMemoryCampaign = (extraWarn?: string) => {
+    const finalLogs = extraWarn ? [...logs, nowLog(extraWarn)] : logs;
     memCampaign = {
       id: `mem-${Date.now()}`,
       form_data: params.formData,
@@ -73,7 +91,7 @@ export async function createCampaign(
       estimated_end: params.estimatedEnd,
       next_run_at: '',
       skip_wait: false,
-      logs,
+      logs: finalLogs,
       items: params.rows.map((answers, idx) => ({
         seq_index: idx + 1,
         answers,
@@ -83,7 +101,11 @@ export async function createCampaign(
       })),
     };
     lastCampaignId = memCampaign.id;
-    return { id: memCampaign.id, backend: 'memory' };
+    return { id: memCampaign.id, backend: 'memory' as const };
+  };
+
+  if (!sb) {
+    return startMemoryCampaign();
   }
 
   // Mark any previously active campaigns as stopped so a clean new one starts
@@ -105,7 +127,13 @@ export async function createCampaign(
     .select('id')
     .single();
 
-  if (error || !camp) throw new Error(`Lỗi lưu chiến dịch vào Supabase: ${error?.message || 'Unknown'}`);
+  if (error || !camp) {
+    if (isPermissionOrMissingTableError(error?.message)) {
+      supabasePermissionDenied = true;
+      return startMemoryCampaign('⚠️ Supabase chưa cấp quyền bảng — tự động chuyển sang chạy trực tiếp trên Worker.');
+    }
+    throw new Error(`Lỗi lưu chiến dịch vào Supabase: ${error?.message || 'Unknown'}`);
+  }
 
   const itemRows = params.rows.map((answers, idx) => ({
     campaign_id: camp.id,
@@ -118,16 +146,22 @@ export async function createCampaign(
   // Insert in chunks of 500 for Supabase payload limits
   for (let i = 0; i < itemRows.length; i += 500) {
     const { error: itemErr } = await sb.from('campaign_items').insert(itemRows.slice(i, i + 500));
-    if (itemErr) throw new Error(`Lỗi lưu hàng đợi lượt gửi: ${itemErr.message}`);
+    if (itemErr) {
+      if (isPermissionOrMissingTableError(itemErr.message)) {
+        supabasePermissionDenied = true;
+        return startMemoryCampaign('⚠️ Supabase chưa cấp quyền bảng campaign_items — tự động chuyển sang chạy trực tiếp trên Worker.');
+      }
+      throw new Error(`Lỗi lưu hàng đợi lượt gửi: ${itemErr.message}`);
+    }
   }
 
   lastCampaignId = camp.id;
-  return { id: camp.id, backend: 'supabase' };
+  return { id: camp.id, backend: 'supabase' as const };
 }
 
 export async function stopActiveCampaign(env: Env) {
-  const sb = getSupabase(env);
-  if (!sb) {
+  const sb = getEffectiveSupabase(env);
+  if (!sb || (memCampaign && memCampaign.id === lastCampaignId)) {
     if (memCampaign && memCampaign.status === 'active') {
       memCampaign.status = 'stopped';
       memCampaign.logs.push(nowLog('⏹️ Đã dừng chiến dịch theo yêu cầu.'));
@@ -143,8 +177,8 @@ export async function stopActiveCampaign(env: Env) {
 }
 
 export async function skipWaitActiveCampaign(env: Env) {
-  const sb = getSupabase(env);
-  if (!sb) {
+  const sb = getEffectiveSupabase(env);
+  if (!sb || (memCampaign && memCampaign.id === lastCampaignId)) {
     if (memCampaign && memCampaign.status === 'active') {
       memCampaign.skip_wait = true;
       memCampaign.logs.push(nowLog('⚡ Đã kích hoạt "Chạy ngay" cho lượt tiếp theo.'));
@@ -169,10 +203,10 @@ async function dispatchOneSubmission(formData: ParsedForm, answers: Record<strin
  * Caps per-invocation work so it always finishes well within Cloudflare Workers Free CPU/subrequest limits.
  */
 export async function processDueCampaignItems(env: Env, maxBatch = 3) {
-  const sb = getSupabase(env);
+  const sb = getEffectiveSupabase(env);
   const nowMs = Date.now();
 
-  if (!sb) {
+  if (!sb || (memCampaign && memCampaign.id === lastCampaignId)) {
     if (!memCampaign || memCampaign.status !== 'active') return;
     const c = memCampaign;
     const qTitles: Record<string, string> = {};
@@ -307,8 +341,8 @@ export async function processDueCampaignItems(env: Env, maxBatch = 3) {
 }
 
 export async function getCampaignStatus(env: Env) {
-  const sb = getSupabase(env);
-  if (!sb) {
+  const sb = getEffectiveSupabase(env);
+  if (!sb || (memCampaign && memCampaign.id === lastCampaignId)) {
     if (!memCampaign) {
       return { active: false, total: 0, current: 0, success: 0, failed: 0, logs: [], next_run_at: '', estimated_end: '', mode_label: 'Chuẩn' };
     }
