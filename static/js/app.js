@@ -164,13 +164,17 @@
     }
   }
 
+  let _onOpenCampaign = null;
+  let _onOpenHistory = null;
+  let _startCustomCampaign = null;
+
   function openPanel(panelId) {
     document.querySelectorAll('.menu-item').forEach((i) => i.classList.toggle('active', i.dataset.panel === panelId));
     document.querySelectorAll('.content-panel').forEach((p) => p.classList.toggle('active', p.id === panelId));
     document.getElementById('studio-rail')?.classList.remove('open');
     document.getElementById('rail-backdrop')?.classList.add('hidden');
-    if (panelId === 'panel-campaign') toggleCampaignWorkspaceViews();
-    if (panelId === 'panel-history') renderSavedFormsList();
+    if (panelId === 'panel-campaign' && _onOpenCampaign) _onOpenCampaign();
+    if (panelId === 'panel-history' && _onOpenHistory) _onOpenHistory();
   }
 
   window.AFF = {
@@ -184,7 +188,7 @@
     addLog,
     notifyUser,
     openPanel,
-    startCustomCampaign: (payload) => startCampaignRequest(payload),
+    startCustomCampaign: (payload) => (_startCustomCampaign ? _startCustomCampaign(payload) : Promise.reject(new Error('Hệ thống chưa sẵn sàng.'))),
   };
 
   // ============================================================================
@@ -289,6 +293,10 @@
       if (parsedForm) { ws.classList.remove('hidden'); es.classList.add('hidden'); }
       else { ws.classList.add('hidden'); es.classList.remove('hidden'); }
     }
+
+    _onOpenCampaign = toggleCampaignWorkspaceViews;
+    _onOpenHistory = renderSavedFormsList;
+    _startCustomCampaign = startCampaignRequest;
 
     // ==========================================================================
     // FORM PARSE & SYNC
